@@ -26,6 +26,7 @@ from ...core.commands import (
     ConfigureSlideshow,
     DeleteOverlayElement,
     EnableOverlay,
+    EnsureConnected,
     FlashOverlayElement,
     KeepAliveLoop,
     LcdSnapshot,
@@ -38,6 +39,7 @@ from ...core.commands import (
     RestoreDeviceState,
     SeekVideo,
     SendColor,
+    SendFrame,
     SetBackgroundMode,
     SetBrightness,
     SetFitMode,
@@ -453,6 +455,148 @@ async def preview_stream(ws: WebSocket, key: str) -> None:
             await asyncio.sleep(frame_interval_s)
     except WebSocketDisconnect:
         log.debug("preview_stream %s: client disconnected", key)
+
+
+def _jpeg_to_wire_frame(trcc, key: str, jpeg: bytes) -> bytes | None:
+    """Decode one JPEG/PNG message and build device wire bytes.
+
+    Runs in a worker thread.  Returns None when the message is not a
+    decodable image.  Nothing is written to disk.
+    """
+    from PySide6.QtGui import QImage
+
+    from ...core.models import RawFrame
+
+    image = QImage.fromData(jpeg)
+    if image.isNull():
+        return None
+    image = image.convertToFormat(QImage.Format.Format_RGB888)
+    width, height = image.width(), image.height()
+    row_len = width * 3
+    stride = image.bytesPerLine()
+    raw = bytes(image.constBits())
+    if stride == row_len:
+        pixels = raw[: row_len * height]
+    else:
+        pixels = b"".join(
+            raw[y * stride: y * stride + row_len] for y in range(height)
+        )
+    device = trcc.get(key)
+    return trcc.display.build_screencast_frame(
+        info=device.info,
+        frame=RawFrame(data=pixels, width=width, height=height),
+        profile=device.profile,
+    )
+
+
+@router.websocket("/frames")
+async def frames_stream(ws: WebSocket, key: str) -> None:
+    """Accept JPEG/PNG frames over a WebSocket and push them to the LCD.
+
+    Each binary message is one image.  Only the newest frame is kept:
+    a worker task encodes and sends one frame at a time, and frames that
+    arrive while it is busy replace the pending one.  Nothing is written
+    to disk and no device settings are changed.
+
+    Auth matches ``/preview/stream``: ``?token=...`` is checked before the
+    handshake is accepted.  An undecodable message is logged and skipped;
+    the socket stays open.
+    """
+    import asyncio
+    import time
+
+    from ...core.errors import DeviceNotFoundError
+    from .main import _api_token
+
+    if _api_token is not None:
+        token = ws.query_params.get("token", "")
+        if not hmac.compare_digest(token, _api_token):
+            await ws.close(code=1008)
+            return
+
+    trcc = ws.app.state.trcc
+    device = None
+    try:
+        device = trcc.get(key)
+    except DeviceNotFoundError:
+        device = None
+    if device is None or not device.is_connected:
+        connect = await asyncio.to_thread(
+            trcc.dispatch, EnsureConnected(key=key),
+        )
+        if connect.ok:
+            try:
+                device = trcc.get(key)
+            except DeviceNotFoundError:
+                device = None
+        if device is None or not device.is_connected:
+            await ws.accept()
+            reason = getattr(connect, "message", "") or "device not connected"
+            await ws.close(code=1011, reason=reason[:120])
+            return
+
+    await ws.accept()
+    await asyncio.to_thread(trcc.dispatch, StopVideo(key=key))
+    log.info("frames %s: stream started", key)
+
+    slot: list[bytes] = []  # at most one pending frame; newest wins
+    arrived = asyncio.Event()
+    stats = {"received": 0, "dropped": 0, "sent": 0, "send_ms": 0.0}
+
+    async def worker() -> None:
+        while True:
+            await arrived.wait()
+            arrived.clear()
+            if not slot:
+                continue
+            jpeg = slot.pop()
+            t0 = time.perf_counter()
+            try:
+                payload = await asyncio.to_thread(
+                    _jpeg_to_wire_frame, trcc, key, jpeg,
+                )
+                if payload is None:
+                    log.warning("frames %s: message is not a decodable image; "
+                                "skipped", key)
+                    continue
+                result = await asyncio.to_thread(
+                    trcc.dispatch, SendFrame(key=key, data=payload),
+                )
+            except DeviceNotFoundError:
+                log.warning("frames %s: device detached; frame skipped", key)
+                continue
+            except Exception as exc:  # keep the worker alive per frame
+                log.warning("frames %s: frame failed: %s", key, exc)
+                continue
+            if not result.ok:
+                log.warning("frames %s: send failed: %s", key, result.message)
+                continue
+            stats["sent"] += 1
+            stats["send_ms"] += (time.perf_counter() - t0) * 1000.0
+            log.debug("frames %s: frame sent", key)
+
+    worker_task = asyncio.create_task(worker())
+    try:
+        while True:
+            jpeg = await ws.receive_bytes()
+            if not jpeg:
+                continue  # text messages carry no image
+            stats["received"] += 1
+            if slot:
+                stats["dropped"] += 1
+            slot[:] = [jpeg]
+            arrived.set()
+    except WebSocketDisconnect:
+        pass
+    finally:
+        worker_task.cancel()
+        sent = stats["sent"]
+        avg_ms = stats["send_ms"] / sent if sent else 0.0
+        log.info(
+            "frames %s: stream ended received=%d sent=%d dropped=%d "
+            "avg_send_ms=%.1f",
+            key, stats["received"], sent, stats["dropped"], avg_ms,
+        )
 
 
 @router.get("/preview")

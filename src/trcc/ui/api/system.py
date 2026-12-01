@@ -129,7 +129,7 @@ def metrics(request: Request) -> dict[str, float]:
     this is the flat ``{id: value}`` shape scripts that read specific
     keys (e.g. ``cpu:temp``) want, without paging the list.
     """
-    log.info("api GET /system/metrics")
+    log.debug("api GET /system/metrics")
     result = request.app.state.trcc.dispatch(ReadSensors())
     return {r.sensor_id: r.value for r in result.readings}
 
