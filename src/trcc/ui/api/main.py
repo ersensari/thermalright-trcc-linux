@@ -92,6 +92,15 @@ def build_app(trcc: App | None = None) -> FastAPI:
     )
     api.state.trcc = trcc
 
+    # The sensor enumerator caches its first poll; only its background
+    # poll thread refreshes it.  The GUI / daemon start that through
+    # MetricsLoop, a standalone API server never did, so /system/metrics
+    # returned the bootstrap snapshot forever.  Poll at 1 s here.
+    try:
+        trcc.platform.sensors().start_polling(1.0)
+    except Exception as e:  # noqa: BLE001 - daemon-client mode has no local sensors
+        log.warning("build_app: sensor polling not started: %s", e)
+
     # ── Request logging — every call gets one INFO line ─────────────
     @api.middleware("http")
     async def log_requests(request: Request, call_next):  # type: ignore[no-untyped-def]
