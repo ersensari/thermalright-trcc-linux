@@ -222,22 +222,48 @@ class NvidiaGpu(GpuSource):
             log.debug("nvmlDeviceGetFanSpeed(%d) failed", self._index, exc_info=True)
             return None
 
+    def _mem_info(self) -> object:
+        """Memory info struct — prefer the v2 API.
+
+        Since driver ~535, NVML carves out a fixed "reserved" allocation
+        (ECC/page-table bookkeeping — ~462 MiB on a 16 GB card) that the
+        legacy v1 struct folds into ``used`` (``used = total - free``).
+        nvidia-smi's ``Used`` column excludes it via v2's dedicated
+        ``reserved`` field, so v1 permanently over-reports vram_used by
+        that fixed amount vs. nvidia-smi.  Falls back to v1 on pynvml/NVML
+        too old to support the v2 struct.
+        """
+        try:
+            return pynvml.nvmlDeviceGetMemoryInfo(self._handle, version=pynvml.nvmlMemory_v2)
+        except Exception:
+            log.debug("nvmlDeviceGetMemoryInfo v2 unavailable (idx=%d), falling back to v1",
+                      self._index, exc_info=True)
+            return pynvml.nvmlDeviceGetMemoryInfo(self._handle)
+
     def vram_used(self) -> float | None:
         log.debug("vram_used: idx=%d", self._index)
         if pynvml is None:
             return None
         try:
-            return float(pynvml.nvmlDeviceGetMemoryInfo(self._handle).used) / (1024 * 1024)
+            return float(self._mem_info().used) / (1024 * 1024)
         except Exception:
             log.debug("nvmlDeviceGetMemoryInfo.used(%d) failed", self._index, exc_info=True)
             return None
 
     def vram_total(self) -> float | None:
+        """Usable VRAM ceiling — physical total minus the fixed reserved
+        carve-out, i.e. the most ``vram_used`` can ever climb to.  The raw
+        physical total never changes and is already known/printed on the
+        card, so this is more useful to watch on the LCD than the fixed
+        number."""
         log.debug("vram_total: idx=%d", self._index)
         if pynvml is None:
             return None
         try:
-            return float(pynvml.nvmlDeviceGetMemoryInfo(self._handle).total) / (1024 * 1024)
+            info = self._mem_info()
+            total = float(info.total)
+            reserved = float(getattr(info, "reserved", 0) or 0)
+            return (total - reserved) / (1024 * 1024)
         except Exception:
             log.debug("nvmlDeviceGetMemoryInfo.total(%d) failed", self._index, exc_info=True)
             return None

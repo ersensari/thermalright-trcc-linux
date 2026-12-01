@@ -20,11 +20,19 @@ All readings are normalized at the source:
 from __future__ import annotations
 
 import logging
+import re
 import threading
 import time
 from pathlib import Path
 
-from ...core.ports import CpuSource, DiskSource, DramSource, FanSource, GpuSource
+from ...core.ports import (
+    BoardTempSource,
+    CpuSource,
+    DiskSource,
+    DramSource,
+    FanSource,
+    GpuSource,
+)
 from .psutil_sources import PsutilCpu
 
 log = logging.getLogger(__name__)
@@ -641,6 +649,105 @@ def discover_dram_temp(devices: list[HwmonDevice]) -> list[DramSource]:
         label = _read_text(dev.path / "temp1_label")
         dram.append(HwmonDram(dev, label))
     return dram
+
+
+# ── Motherboard temperature channels (Super-I/O) ─────────────────────
+# >>> local-board-fs-sensors
+
+# Super-I/O / embedded-controller drivers that expose labelled board channels.
+# These are the chips that carry the T_SENSOR header, so they are also the only
+# place a user-installed probe can appear.
+_BOARD_DRIVERS = (
+    "nct6683", "nct6686", "nct6687", "nct6775", "nct6779", "nct6791",
+    "nct6792", "nct6793", "nct6795", "nct6796", "nct6797", "nct6798",
+    "it87", "it8620", "it8628", "it8686", "it8688", "it8792",
+)
+
+# Labels that conventionally mean "the PCB's own ambient sensor".
+_BOARD_ALIAS_LABELS = ("system", "systin", "mainboard", "motherboard")
+# Labels that conventionally mean "a probe measuring air".
+_CASE_ALIAS_LABELS = ("t_sensor", "tsensor", "temp_sensor", "ambient", "case")
+
+
+def _slug(text: str) -> str:
+    """'CPU Socket' -> 'cpu-socket'.  Stable, lowercase, theme-safe."""
+    return re.sub(r"-+", "-", re.sub(r"[^a-z0-9]+", "-", text.strip().lower())).strip("-")
+
+
+class HwmonBoardTemp(BoardTempSource):
+    """One labelled ``tempN`` channel on a Super-I/O hwmon node."""
+
+    def __init__(self, hwmon: HwmonDevice, idx: int, label: str) -> None:
+        self._hwmon = hwmon
+        self._idx = idx
+        self._label = label
+
+    @property
+    def key(self) -> str:
+        return _slug(self._label)
+
+    @property
+    def name(self) -> str:
+        return self._label
+
+    def temp(self) -> float | None:
+        return self._hwmon.read_temp(self._idx)
+
+
+def discover_board_temps(devices: list[HwmonDevice]) -> list[BoardTempSource]:
+    """Every labelled temp channel on a Super-I/O node, minus dead headers.
+
+    A channel reading exactly 0.0 is an unpopulated header (this board's "CPU"
+    channel is one) and is dropped — a real sensor sitting at precisely 0.0 °C
+    is not a case worth keeping a dead row for.  A channel pinned near full
+    scale is deliberately NOT filtered: it may be a floating input or a
+    genuinely hot chipset, and nothing in sysfs distinguishes them.
+    """
+    log.info("discover_board_temps: devices=%d", len(devices))
+    found: list[BoardTempSource] = []
+    for dev in devices:
+        if dev.driver not in _BOARD_DRIVERS:
+            continue
+        for label_path in sorted(dev.path.glob("temp*_label")):
+            m = re.fullmatch(r"temp(\d+)_label", label_path.name)
+            if m is None:
+                continue
+            idx = int(m.group(1))
+            label = (_read_text(label_path) or "").strip()
+            if not label:
+                continue
+            value = dev.read_temp(idx)
+            if value is None:
+                log.debug("discover_board_temps: %s temp%d (%s) unreadable — skip",
+                          dev.driver, idx, label)
+                continue
+            if value == 0.0:
+                log.debug("discover_board_temps: %s temp%d (%s) reads 0.0 — "
+                          "unpopulated header, skip", dev.driver, idx, label)
+                continue
+            found.append(HwmonBoardTemp(dev, idx, label))
+            log.debug("discover_board_temps: %s temp%d -> board:%s:temp (%.1f C)",
+                      dev.driver, idx, _slug(label), value)
+    log.info("discover_board_temps: %d channel(s)", len(found))
+    return found
+
+
+def board_alias_keys(sources: list[BoardTempSource]) -> dict[str, str]:
+    """Map ``board:temp`` / ``case:temp`` onto whichever channels claim them.
+
+    Returns ``{alias_key: source_key}`` for the aliases that resolve.  Boards
+    mislabel these channels often enough that callers must tolerate an empty
+    result and fall back to addressing a channel by its own key.
+    """
+    aliases: dict[str, str] = {}
+    for src in sources:
+        low = src.name.strip().lower()
+        if "board:temp" not in aliases and low in _BOARD_ALIAS_LABELS:
+            aliases["board:temp"] = src.key
+        if "case:temp" not in aliases and low in _CASE_ALIAS_LABELS:
+            aliases["case:temp"] = src.key
+    log.info("board_alias_keys: %s", aliases or "none resolved")
+    return aliases
 
 
 # ── Memory channel clock (DDR5 SPD, rootless one-shot) ───────────────

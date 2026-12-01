@@ -309,6 +309,38 @@ class OverlayService:
                 list(sensors.keys())[:5],
             )
             return
+        # >>> local-metric-scaling
+        # Presentation-time arithmetic, because a format spec cannot do any:
+        # `{value:.0f}` can round but not convert. Two real needs on this
+        # machine — a case fan HUB that sums six tachometers into one channel
+        # (6417 RPM is six fans at ~1070, not one fan at 6417), and MB readings
+        # a panel wants in GB. Both are presentation choices, so they belong on
+        # the element, not in a derived sensor key.
+        #
+        #   "scale":   multiply (default 1.0)
+        #   "divisor": divide   (default 1.0), applied after scale
+        #
+        # Kept separate rather than one field because a divisor reads correctly
+        # in the theme file: `"divisor": 6` for the hub, `"divisor": 1024` for
+        # MB->GB. Expressing those as 0.1667 / 0.000977 would be write-only.
+        try:
+            scale = float(element.get("scale", 1.0))
+            divisor = float(element.get("divisor", 1.0))
+        except (TypeError, ValueError):
+            log.warning("draw_metric %s: metric %r has a non-numeric scale/"
+                        "divisor — ignoring both", source, metric_id)
+            scale, divisor = 1.0, 1.0
+        if divisor == 0.0:
+            log.warning("draw_metric %s: metric %r has divisor=0 — ignoring",
+                        source, metric_id)
+            divisor = 1.0
+        if scale != 1.0 or divisor != 1.0:
+            before = value
+            value = value * scale / divisor
+            log.debug("draw_metric %s: metric %r scaled %s -> %s "
+                      "(scale=%s divisor=%s)",
+                      source, metric_id, before, value, scale, divisor)
+
         fmt = str(element.get("format", "{value}"))
         text = fmt.format(value=value)
         # ``show_unit`` mirrors the Windows unit-switch (myModeSub == 1): when

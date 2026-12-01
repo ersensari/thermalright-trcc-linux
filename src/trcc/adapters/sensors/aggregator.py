@@ -27,6 +27,8 @@ from contextlib import AbstractContextManager, nullcontext
 
 from ...core.models import MIN_REFRESH_INTERVAL_S, SensorReading
 from ...core.ports import (
+    BoardTempSource,
+    FilesystemSource,
     CpuSource,
     DiskSource,
     DramSource,
@@ -39,6 +41,7 @@ from .hwmon import (
     HwmonCpu,
     SpdClock,
     discover_amd_gpus,
+    discover_board_temps,
     discover_disk_temp,
     discover_dram_temp,
     discover_fans,
@@ -46,6 +49,8 @@ from .hwmon import (
     find_cpu_temp_device,
     scan_hwmon_devices,
 )
+from .filesystems import discover_filesystems
+from .hwmon import board_alias_keys
 from .nvml import discover_nvidia_gpus
 from .psutil_sources import ComputedIo, PsutilCpu, PsutilMemory
 
@@ -150,6 +155,8 @@ class BaselineSensors(SensorEnumerator):
                  fans: list[FanSource] | None = None,
                  disks: list[DiskSource] | None = None,
                  dram: list[DramSource] | None = None,
+                 board: list[BoardTempSource] | None = None,
+                 filesystems: list[FilesystemSource] | None = None,
                  spd_clock: SpdClock | None = None,
                  thread_context: Callable[[], AbstractContextManager[None]]
                      = nullcontext) -> None:
@@ -159,6 +166,12 @@ class BaselineSensors(SensorEnumerator):
         self._fans: list[FanSource] = fans or []
         self._disks: list[DiskSource] = disks or []
         self._dram: list[DramSource] = dram or []
+        # >>> local-board-fs-sensors
+        self._board: list[BoardTempSource] = board or []
+        self._filesystems: list[FilesystemSource] = filesystems or []
+        # board:temp / case:temp resolve only when a channel label claims
+        # them; boards mislabel often, so an empty map is normal.
+        self._board_aliases = board_alias_keys(self._board)
         self._spd_clock = spd_clock
         # Per-thread OS setup the poll thread enters before touching OS
         # sensor APIs (Windows → COM apartment for WMI; others → no-op).
@@ -270,6 +283,33 @@ class BaselineSensors(SensorEnumerator):
                 readings.append(SensorReading(
                     sensor_id=key, category=cat,
                     value=current.get(key, 0.0), unit=unit, label=fan.name,
+                ))
+
+        # >>> local-board-fs-sensors
+        for i, disk in enumerate(self._disks):
+            readings.append(SensorReading(
+                sensor_id=f"disk:{i}:temp", category="temperature",
+                value=current.get(f"disk:{i}:temp", 0.0), unit="°C",
+                label=disk.name,
+            ))
+        for src in self._board:
+            readings.append(SensorReading(
+                sensor_id=f"board:{src.key}:temp", category="temperature",
+                value=current.get(f"board:{src.key}:temp", 0.0), unit="°C",
+                label=src.name,
+            ))
+        for alias in self._board_aliases:
+            readings.append(SensorReading(
+                sensor_id=alias, category="temperature",
+                value=current.get(alias, 0.0), unit="°C",
+            ))
+        for fs in self._filesystems:
+            for suffix, unit in (("used_gb", "GB"), ("free_gb", "GB"),
+                                 ("total_gb", "GB"), ("percent", "%")):
+                readings.append(SensorReading(
+                    sensor_id=f"fs:{fs.key}:{suffix}", category="storage",
+                    value=current.get(f"fs:{fs.key}:{suffix}", 0.0), unit=unit,
+                    label=fs.name,
                 ))
 
         for key, cat, unit in _io_keys() + _time_keys():
@@ -393,6 +433,11 @@ class BaselineSensors(SensorEnumerator):
         ]
         if disk_temps:
             _store(r, "disk:temp", max(disk_temps))
+        # >>> local-board-fs-sensors — the per-drive values were already read
+        # above and discarded by the fold; publish them too.
+        for i, disk in enumerate(self._disks):
+            _store(r, f"disk:{i}:temp",
+                   self._read(disk.temp, f"disk:{i}:temp"))
 
         # DRAM temperature — one DramSource per DIMM; the model carries a single
         # ``mem_temp`` slot, so collapse to the HOTTEST module, mirroring disk.
@@ -407,6 +452,32 @@ class BaselineSensors(SensorEnumerator):
         if self._spd_clock is not None:
             _store(r, "memory:clock",
                    self._read(self._spd_clock.clock, "memory:clock"))
+
+        # >>> local-board-fs-sensors
+        # Board channels: each addressed by its own slug, because they measure
+        # unrelated things (PCB, VRM, an M.2 slot, a user T_SENSOR probe) and
+        # folding them to one value would be meaningless.
+        board_by_key: dict[str, float] = {}
+        for src in self._board:
+            value = self._read(src.temp, f"board:{src.key}:temp")
+            if value is not None:
+                board_by_key[src.key] = value
+                _store(r, f"board:{src.key}:temp", value)
+        for alias, src_key in self._board_aliases.items():
+            if src_key in board_by_key:
+                _store(r, alias, board_by_key[src_key])
+
+        # Filesystem capacity — one poll per mount, three keys plus percent.
+        for fs in self._filesystems:
+            usage = self._read(fs.usage, f"fs:{fs.key}")
+            if usage is None:
+                continue
+            used_gb, free_gb, total_gb = usage
+            _store(r, f"fs:{fs.key}:used_gb", used_gb)
+            _store(r, f"fs:{fs.key}:free_gb", free_gb)
+            _store(r, f"fs:{fs.key}:total_gb", total_gb)
+            if total_gb > 0:
+                _store(r, f"fs:{fs.key}:percent", 100.0 * used_gb / total_gb)
 
         # IO + time
         try:
@@ -457,11 +528,15 @@ def build_linux_sensors() -> BaselineSensors:
     fans = discover_fans(hwmon_devices)
     disks = discover_disk_temp(hwmon_devices)
     dram = discover_dram_temp(hwmon_devices)
+    board = discover_board_temps(hwmon_devices)
+    filesystems = discover_filesystems()
     spd_clock = SpdClock()
     log.info("Linux sensors: cpu_temp=%s, gpus=%d, fans=%d, disks=%d, dram=%d, "
-             "mem_clock=%s",
+             "board=%d, fs=%d, mem_clock=%s",
              "yes" if cpu.temp() is not None else "no",
-             len(gpus), len(fans), len(disks), len(dram), spd_clock.clock())
+             len(gpus), len(fans), len(disks), len(dram), len(board),
+             len(filesystems), spd_clock.clock())
     return BaselineSensors(cpu=cpu, memory=PsutilMemory(),
                            gpus=gpus, fans=fans, disks=disks, dram=dram,
+                           board=board, filesystems=filesystems,
                            spd_clock=spd_clock)

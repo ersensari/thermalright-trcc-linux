@@ -539,6 +539,59 @@ class DramSource(ABC):
         """Current temperature in °C, or None."""
 
 
+# ── Motherboard temperature + filesystem capacity ────────────────────
+# >>> local-board-fs-sensors
+
+
+class BoardTempSource(ABC):
+    """One motherboard temperature channel on a Super-I/O chip.
+
+    Distinct from :class:`DiskSource` / :class:`DramSource`, which fold to a
+    single hottest value: board channels measure unrelated things (PCB near the
+    chipset, VRM, an M.2 slot, a user-installed T_SENSOR probe), so folding them
+    would be meaningless.  Each is addressed by its own key and the aggregator
+    additionally aliases the two conventional roles into ``board:temp`` and
+    ``case:temp`` when a label identifies them.
+    """
+
+    @property
+    @abstractmethod
+    def key(self) -> str:
+        """Slug of the channel label, e.g. 'system', 'cpu-socket', 'pch'."""
+
+    @property
+    @abstractmethod
+    def name(self) -> str:
+        """Raw label as the chip reports it, e.g. 'CPU Socket'."""
+
+    @abstractmethod
+    def temp(self) -> float | None:
+        """Current temperature in °C, or None."""
+
+
+class FilesystemSource(ABC):
+    """One mounted filesystem's capacity.
+
+    Capacity is not a hardware sensor, but a dashboard treats it like one, and
+    routing it through the same enumerator keeps a single poll path and a single
+    key namespace.
+    """
+
+    @property
+    @abstractmethod
+    def key(self) -> str:
+        """Slug of the mountpoint, e.g. 'root', 'var-lib-docker'."""
+
+    @property
+    @abstractmethod
+    def name(self) -> str:
+        """Mountpoint as mounted, e.g. '/var/lib/docker'."""
+
+    @abstractmethod
+    def usage(self) -> tuple[float, float, float] | None:
+        """``(used_gb, free_gb, total_gb)``, or None when the mount is gone."""
+
+
 # =========================================================================
 # SensorEnumerator — the aggregate: composes one CPU + one memory + N GPUs + N fans
 # =========================================================================
